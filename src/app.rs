@@ -2,8 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
 use crate::fsutil::{self, Entry};
-use crate::pins::Pin;
+use crate::pins::{self, Pin};
 
 #[derive(Clone, Debug)]
 pub struct Column {
@@ -154,6 +156,147 @@ impl App {
             *column = fresh;
         }
 
+        self.refresh_preview();
+    }
+
+    /// Handle one key event. Only presses are processed; Ctrl+C quits from
+    /// every mode.
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+
+        self.status = None;
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.outcome = Some(Outcome::Quit);
+            return;
+        }
+
+        if matches!(self.mode, Mode::Browsing) {
+            self.on_key_browsing(key.code, ctrl);
+        } else if matches!(self.mode, Mode::AddPopup(_)) {
+            self.on_key_add(key.code, ctrl);
+        } else {
+            self.on_key_confirm(key.code, ctrl);
+        }
+    }
+
+    fn on_key_browsing(&mut self, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Right => self.enter_right(),
+            KeyCode::Left => self.go_left(),
+            KeyCode::Enter => self.confirm_selection(),
+            KeyCode::Esc => self.outcome = Some(Outcome::Quit),
+            KeyCode::Char(c) if !ctrl => match c.to_ascii_lowercase() {
+                'h' => self.jump_to_pins(),
+                'p' => self.mode = Mode::AddPopup(String::new()),
+                'd' => {
+                    if self.trail.is_empty() && !self.pins.is_empty() {
+                        self.mode = Mode::ConfirmUnpin;
+                    }
+                }
+                '.' => self.toggle_hidden(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn on_key_add(&mut self, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Esc => self.mode = Mode::Browsing,
+            KeyCode::Enter => self.commit_add(),
+            KeyCode::Backspace => {
+                if let Mode::AddPopup(buffer) = &mut self.mode {
+                    buffer.pop();
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Mode::AddPopup(buffer) = &mut self.mode {
+                    buffer.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_confirm(&mut self, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Char(c) if !ctrl && c.eq_ignore_ascii_case(&'y') => self.commit_unpin(),
+            KeyCode::Char(c) if !ctrl && c.eq_ignore_ascii_case(&'n') => {
+                self.mode = Mode::Browsing;
+            }
+            KeyCode::Enter | KeyCode::Esc => self.mode = Mode::Browsing,
+            _ => {}
+        }
+    }
+
+    fn confirm_selection(&mut self) {
+        if !self.highlighted_usable() {
+            self.status = Some("Directory is missing".to_string());
+            return;
+        }
+
+        let Some(path) = self.highlighted_path() else {
+            return;
+        };
+        self.outcome = Some(Outcome::Cd(path));
+    }
+
+    fn commit_add(&mut self) {
+        let Mode::AddPopup(input) = &self.mode else {
+            return;
+        };
+        let input = input.clone();
+
+        let mut pins = self.pins.clone();
+        let index = match pins::add_pin(&mut pins, &input) {
+            Ok(index) => index,
+            Err(error) => {
+                self.status = Some(error);
+                return;
+            }
+        };
+
+        if let Err(error) = pins::save(&self.config_path, &pins) {
+            self.status = Some(error);
+            return;
+        }
+
+        self.pins = pins;
+        self.pin_index = index;
+        self.trail.clear();
+        self.mode = Mode::Browsing;
+        self.refresh_preview();
+    }
+
+    fn commit_unpin(&mut self) {
+        if self.pins.is_empty() {
+            self.mode = Mode::Browsing;
+            return;
+        }
+
+        let index = self.pin_index.min(self.pins.len() - 1);
+        let mut pins = self.pins.clone();
+        pins::remove_pin(&mut pins, index);
+
+        if let Err(error) = pins::save(&self.config_path, &pins) {
+            self.status = Some(error);
+            return;
+        }
+
+        self.pins = pins;
+        self.trail.clear();
+        if self.pins.is_empty() {
+            self.pin_index = 0;
+        } else if self.pin_index >= self.pins.len() {
+            self.pin_index = self.pins.len() - 1;
+        }
+        self.mode = Mode::Browsing;
         self.refresh_preview();
     }
 }
@@ -464,5 +607,239 @@ mod tests {
         app.enter_right();
 
         assert!(app.trail.is_empty());
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            app.on_key(key(KeyCode::Char(character)));
+        }
+    }
+
+    #[test]
+    fn escape_in_browsing_quits() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Esc));
+
+        assert_eq!(app.outcome, Some(Outcome::Quit));
+    }
+
+    #[test]
+    fn escape_in_the_add_popup_only_closes_the_popup() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Esc));
+
+        assert_eq!(app.mode, Mode::Browsing);
+        assert_eq!(app.outcome, None);
+    }
+
+    #[test]
+    fn letters_type_into_the_add_popup() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Char('p')));
+        assert_eq!(app.mode, Mode::AddPopup(String::new()));
+
+        type_text(&mut app, "HPD.");
+
+        assert_eq!(app.mode, Mode::AddPopup("HPD.".to_string()));
+        assert_eq!(app.outcome, None);
+        assert!(app.trail.is_empty());
+        assert_eq!(app.pins.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_every_mode() {
+        let tree = tree();
+
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+        app.on_key(ctrl_key(KeyCode::Char('c')));
+        assert_eq!(app.outcome, Some(Outcome::Quit));
+
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(ctrl_key(KeyCode::Char('c')));
+        assert_eq!(app.outcome, Some(Outcome::Quit));
+
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::ConfirmUnpin);
+        app.on_key(ctrl_key(KeyCode::Char('c')));
+        assert_eq!(app.outcome, Some(Outcome::Quit));
+    }
+
+    #[test]
+    fn enter_cds_at_the_pin_and_at_depth_two() {
+        let tree = tree();
+
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.outcome, Some(Outcome::Cd(tree.root.clone())));
+
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+        app.on_key(key(KeyCode::Right));
+        app.on_key(key(KeyCode::Right));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.outcome, Some(Outcome::Cd(tree.root.join("a/b"))));
+    }
+
+    #[test]
+    fn enter_on_a_missing_pin_sets_status_but_no_outcome() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        std::fs::remove_dir_all(&tree.root).unwrap();
+        app.on_key(key(KeyCode::Enter));
+
+        assert_eq!(app.outcome, None);
+        assert_eq!(app.status.as_deref(), Some("Directory is missing"));
+    }
+
+    #[test]
+    fn d_is_ignored_while_deep_in_the_trail_or_without_pins() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.trail.len(), 1);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Browsing);
+
+        let mut app = app_with(Vec::new());
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Browsing);
+    }
+
+    #[test]
+    fn confirm_enter_n_and_escape_cancel() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Browsing);
+        assert_eq!(app.pins.len(), 1);
+
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.mode, Mode::Browsing);
+        assert_eq!(app.pins.len(), 1);
+
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Browsing);
+        assert_eq!(app.pins.len(), 1);
+        assert_eq!(app.outcome, None);
+    }
+
+    #[test]
+    fn confirm_y_removes_the_pin_and_saves() {
+        let tree = tree();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = config_dir.path().join("pins.json");
+        let mut app = App::new(config.clone(), vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('y')));
+
+        assert_eq!(app.mode, Mode::Browsing);
+        assert!(app.pins.is_empty());
+        assert_eq!(app.pin_index, 0);
+        assert!(app.preview.is_none());
+        assert!(crate::pins::load(&config).unwrap().is_empty());
+    }
+
+    #[test]
+    fn adding_a_pin_selects_it_and_saves() {
+        let tree = tree();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = config_dir.path().join("pins.json");
+        let mut app = App::new(config.clone(), vec![pin("root", &tree.root)]);
+        let target = dunce::canonicalize(tree.root.join("empty")).unwrap();
+
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.trail.len(), 1);
+
+        app.on_key(key(KeyCode::Char('p')));
+        type_text(&mut app, &target.display().to_string());
+        app.on_key(key(KeyCode::Enter));
+
+        assert_eq!(app.mode, Mode::Browsing);
+        assert_eq!(app.pins.len(), 2);
+        assert_eq!(app.pin_index, 1);
+        assert!(app.trail.is_empty());
+        assert_eq!(app.highlighted_path(), Some(target.clone()));
+
+        let saved = crate::pins::load(&config).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].path, target);
+    }
+
+    #[test]
+    fn a_bad_path_keeps_the_add_popup_open() {
+        let tree = tree();
+        let mut app = app_with(vec![pin("root", &tree.root)]);
+
+        app.on_key(key(KeyCode::Char('p')));
+        type_text(&mut app, "relative\\dir");
+        app.on_key(key(KeyCode::Enter));
+
+        assert!(matches!(app.mode, Mode::AddPopup(_)));
+        assert_eq!(app.status.as_deref(), Some("Use an absolute path"));
+        assert_eq!(app.pins.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_list_unchanged() {
+        let tree = tree();
+        let config_dir = tempfile::tempdir().unwrap();
+        // A directory cannot be replaced by the temporary file, so saving fails.
+        let config = config_dir.path().to_path_buf();
+        let mut app = App::new(config, Vec::new());
+        let target = dunce::canonicalize(tree.root.join("empty")).unwrap();
+
+        app.on_key(key(KeyCode::Char('p')));
+        type_text(&mut app, &target.display().to_string());
+        app.on_key(key(KeyCode::Enter));
+
+        assert!(matches!(app.mode, Mode::AddPopup(_)));
+        assert!(app.pins.is_empty());
+        assert!(app.preview.is_none());
+        assert!(app.status.is_some());
+    }
+
+    #[test]
+    fn release_events_are_ignored() {
+        let tree = tree();
+        let mut app = app_with(vec![
+            pin("root", &tree.root),
+            pin("empty", &tree.root.join("empty")),
+        ]);
+
+        let mut down = key(KeyCode::Down);
+        down.kind = KeyEventKind::Release;
+        app.on_key(down);
+        assert_eq!(app.pin_index, 0);
+
+        let mut escape = key(KeyCode::Esc);
+        escape.kind = KeyEventKind::Release;
+        app.on_key(escape);
+        assert_eq!(app.outcome, None);
+
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.pin_index, 1);
     }
 }
