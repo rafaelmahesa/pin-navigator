@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{self, Event};
 use crate::app::{App, Outcome};
 
 #[derive(Debug, Parser)]
+#[command(version, about)]
 struct Args {
     /// Write the chosen directory to FILE instead of stdout.
     #[arg(long, value_name = "FILE")]

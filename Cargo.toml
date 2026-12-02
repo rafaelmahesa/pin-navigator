@@ -2,6 +2,13 @@
 name = "pin-navigator"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Pin directories and jump to them from a terminal TUI"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rafaelmahesa/pin-navigator"
+readme = "README.md"
+keywords = ["cli", "tui", "navigation", "terminal"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "pin-navigator-bin"
@@ -18,3 +25,8 @@ anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
