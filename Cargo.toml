@@ -3,4 +3,18 @@ name = "pin-navigator"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "pin-navigator-bin"
+path = "src/main.rs"
+
 [dependencies]
+ratatui = "0.30"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+dunce = "1"
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
